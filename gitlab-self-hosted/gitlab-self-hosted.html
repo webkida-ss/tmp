@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="AWS 上の GitLab Self-Managed の構成、運用・復旧、EKS Worker と Cursor Web の接続設計。">
+  <title>AWS 上の GitLab セルフホスト設計 | Cursor on EKS 設計資料</title>
+  <link rel="stylesheet" href="assets/style.css">
+  <style>
+    .supplement { max-width: 1216px; margin: auto; padding: 24px 40px 48px; }
+    .back { display: inline-flex; align-items: center; min-height: 44px; margin-bottom: 28px; }
+    .supplement-layout { display: grid; grid-template-columns: 195px minmax(0, 1fr); gap: 40px; }
+    .section-nav { align-self: start; position: sticky; top: 24px; }
+    .section-nav h2 { border: 0; margin: 0; padding: 0 0 8px; font-size: 16px; }
+    .section-nav ul { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; }
+    .section-nav li { margin: 0; }
+    .section-nav a { display: flex; align-items: center; min-height: 44px; padding: 6px 10px; background: var(--paper); border: 1px solid var(--line); border-radius: 7px; }
+    .article .doc-meta { font-size: 13px; }
+    .article .callout, .article .callout strong { font-size: 16px; }
+    .connection-figure {
+      --diagram-columns: minmax(0, 1fr) minmax(76px, 20%) minmax(0, 1fr);
+      --control-ink: #325982;
+      --control-paper: #edf4fb;
+      --control-line: #b8cce2;
+      margin: 24px 0 30px;
+    }
+    .connection-figure figcaption { margin-bottom: 12px; font-weight: 700; }
+    .diagram-grid { display: grid; grid-template-columns: var(--diagram-columns); column-gap: 12px; }
+    .diagram-node {
+      display: grid;
+      align-content: center;
+      gap: 4px;
+      min-width: 0;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: var(--paper);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    .diagram-node small { color: var(--muted); font-size: .875rem; }
+    .node-control { background: var(--control-paper); border-color: var(--control-line); }
+    .node-git { background: var(--accent-soft); }
+    .diagram-edge {
+      display: grid;
+      align-content: center;
+      gap: 5px;
+      min-width: 0;
+      color: var(--edge-color, var(--accent));
+      font-size: .8125rem;
+      line-height: 1.4;
+      text-align: center;
+    }
+    .edge-control { --edge-color: var(--control-ink); --edge-style: dashed; }
+    .edge-backup { --edge-color: var(--warn); }
+    .diagram-arrow {
+      position: relative;
+      width: 100%;
+      border-top: 2px var(--edge-style, solid) currentColor;
+    }
+    .diagram-arrow::after {
+      content: "";
+      position: absolute;
+      box-sizing: border-box;
+      top: -5px;
+      right: 1px;
+      width: 8px;
+      height: 8px;
+      border-top: 2px solid;
+      border-right: 2px solid;
+      transform: rotate(45deg);
+    }
+    .edge-left .diagram-arrow::after { right: auto; left: 1px; transform: rotate(-135deg); }
+    .edge-vertical {
+      grid-template-columns: auto auto;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding-block: 6px;
+      text-align: left;
+    }
+    .edge-vertical .diagram-arrow {
+      grid-area: 1 / 1;
+      width: 0;
+      height: 30px;
+      border-top: 0;
+      border-left: 2px var(--edge-style, solid) currentColor;
+    }
+    .edge-vertical .diagram-arrow::after { top: auto; right: -3px; bottom: 1px; transform: rotate(135deg); }
+    .edge-up .diagram-arrow::after { top: 1px; bottom: auto; transform: rotate(-45deg); }
+    .system-map { padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); }
+    .system-outer { padding-inline: 13px; }
+    .system-egress { grid-column: 3; }
+    .aws-zone { padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); }
+    .zone-name { display: block; margin-bottom: 10px; color: var(--muted); font-size: .875rem; }
+    .disk-label { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--line); }
+    .connection-key { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 12px; color: var(--muted); font-size: .875rem; }
+    .connection-key span { display: inline-flex; align-items: center; gap: 6px; }
+    .connection-key span::before { content: ""; width: 20px; border-top: 2px var(--edge-style, solid) var(--edge-color, var(--accent)); }
+    .diagram-note { margin: 10px 0 0; color: var(--muted); font-size: .9375rem; }
+    .diagram-description { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); }
+    .sequence { margin: 0; }
+    .sequence > li { margin: 0 0 10px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); }
+    .sequence > li::marker { font-weight: 700; }
+    .sequence h3 { margin: 0 0 8px; font-size: 1rem; }
+    .sequence p { margin: 8px 0 0; }
+    .worker-links { row-gap: 6px; }
+    .worker-links .diagram-node:first-child { grid-row: span 2; }
+    .article > section:first-of-type > h2 { margin-top: 0; padding-top: 0; border-top: 0; }
+    .table-wrap table { font-size: 15px; }
+    .table-wrap th { font-size: 14px; }
+    .sources { margin-bottom: 32px; }
+    .table-hint { display: none; color: var(--muted); font-size: 14px; }
+    @media (max-width: 860px) {
+      .supplement { padding-inline: 28px; }
+      .supplement-layout { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+      .section-nav { position: static; }
+      .section-nav ul { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .section-nav a { height: 100%; }
+    }
+    @media (max-width: 560px) {
+      .supplement { padding: 16px 16px 32px; }
+      .supplement-layout { gap: 20px; }
+      .article { font-size: 16px; }
+      .section-nav ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .connection-figure { --diagram-columns: minmax(0, 1fr) 76px minmax(0, 1fr); }
+      .system-map { padding: 8px; }
+      .system-outer { padding-inline: 7px; }
+      .aws-zone { padding: 6px; }
+      .diagram-grid { column-gap: 6px; }
+      .diagram-node, .sequence > li { padding: 8px; }
+      .diagram-node { font-size: .9375rem; }
+      .table-hint { display: block; }
+    }
+    @media print {
+      .supplement { max-width: none; padding: 0; }
+      .supplement-layout { display: block; }
+      .section-nav, .back, .table-hint { display: none; }
+      .system-map, .sequence > li, .callout { break-inside: avoid; }
+      .table-wrap table { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">本文へ移動</a>
+  <div class="supplement">
+    <header>
+      <a class="back" href="gitlab-cursor-plan.html">← GitLab と Cursor の接続計画へ</a>
+      <h1>AWS 上の GitLab セルフホスト設計</h1>
+      <p class="lead">GitLab Self-Managed を小規模チームの Git リポジトリとして立ち上げ、開発者と EKS 上の Worker から使うための設計。</p>
+      <div class="doc-meta"><span>運用構成案</span><span>2026-12-07 作成・12-16 補足 JST</span><span>構築・実環境での検証は未実施</span></div>
+      <div class="callout">
+        <strong><a href="gitlab-cursor-plan.html">最小構成から始める場合は、GitLab と Cursor の接続計画へ →</a></strong>
+        <p><a href="gitlab-cursor-plan.html#methods">OAuth 標準連携と Worker 経由の 2 方式</a>を比較し、<a href="gitlab-cursor-plan.html#phases">Phase 1〜4 の導入計画</a>で試験の範囲を決めます。このページは Phase 4 で GitLab と自社 EKS Worker を組み合わせる運用例です。</p>
+      </div>
+    </header>
+    <div class="supplement-layout">
+      <nav class="section-nav" aria-labelledby="contents">
+        <h2 id="contents">この資料の目次</h2>
+        <ul>
+          <li><a href="#architecture">運用時の構成</a></li>
+          <li><a href="#network">接続と認証</a></li>
+          <li><a href="#cursor">Cursor・EKS 連携</a></li>
+          <li><a href="#operations">運用・復旧</a></li>
+          <li><a href="#rollout">構築と受入</a></li>
+          <li><a href="#sources">公式資料</a></li>
+        </ul>
+      </nav>
+      <main id="main" class="article" tabindex="-1">
+        <section aria-labelledby="architecture">
+          <h2 id="architecture">運用時の構成</h2>
+          <figure class="connection-figure" aria-labelledby="system-map-caption" aria-describedby="system-map-description">
+            <figcaption id="system-map-caption">開発者・Cursor・AWS の接続構成</figcaption>
+            <p class="diagram-description" id="system-map-description">開発者は Cursor Web から依頼を送ります。EKS の Controller と Worker はそれぞれ Cursor に外向き HTTPS で接続します。開発者は社内ネットワークか VPN 経由、Worker はプライベートネットワーク経由で、内部 ALB の HTTPS 443 に接続します。ALB は HTTP 80 で GitLab EC2 に転送します。GitLab のデータは EBS に保存し、日次バックアップを S3 に送ります。</p>
+            <div class="system-map" aria-hidden="true">
+              <div class="diagram-grid system-outer">
+                <div class="diagram-node"><strong>開発者</strong><small>ブラウザ・Git クライアント</small></div>
+                <div class="diagram-edge edge-control"><span>Cursor Web<br>で依頼</span><span class="diagram-arrow"></span></div>
+                <div class="diagram-node node-control"><strong>Cursor クラウド</strong><small>Pool に依頼を登録</small></div>
+              </div>
+              <div class="diagram-grid system-outer">
+                <div class="diagram-edge edge-vertical"><span>社内網／VPN<br>HTTPS 443</span><span class="diagram-arrow"></span></div>
+                <div class="diagram-edge edge-vertical edge-up edge-control system-egress"><span>EKS から<br>外向き HTTPS</span><span class="diagram-arrow"></span></div>
+              </div>
+              <div class="aws-zone">
+                <strong class="zone-name">AWS 東京リージョン</strong>
+                <div class="diagram-grid">
+                  <div class="diagram-node node-git"><strong>内部 ALB</strong><small>プライベート DNS<br>TLS 終端・2 AZ</small></div>
+                  <div class="diagram-edge edge-left"><span>Worker 発<br>Git / HTTPS 443</span><span class="diagram-arrow"></span></div>
+                  <div class="diagram-node"><strong>Amazon EKS</strong><small>Controller と Worker Pod</small></div>
+                </div>
+                <div class="diagram-grid">
+                  <div class="diagram-edge edge-vertical"><span>HTTP 80</span><span class="diagram-arrow"></span></div>
+                </div>
+                <div class="diagram-grid">
+                  <div class="diagram-node node-git"><strong>GitLab EC2</strong><small>単一 AZ・1 台</small><small class="disk-label">永続データは暗号化 EBS</small></div>
+                  <div class="diagram-edge edge-backup"><span>日次バックアップ</span><span class="diagram-arrow"></span></div>
+                  <div class="diagram-node"><strong>Amazon S3</strong><small>データと設定を保管</small></div>
+                </div>
+              </div>
+              <div class="connection-key"><span class="edge-control">Cursor の制御通信</span><span>GitLab への通信</span><span class="edge-backup">バックアップ</span></div>
+            </div>
+            <p class="diagram-note"><a href="figures/gitlab-aws.html">EKS・GitLab・保存先の構成図を拡大する</a></p>
+            <p class="diagram-note">基盤運用者は SSM Session Manager で EC2 を管理します。<a href="#cursor-flow">Cursor Web からの起動フローを見る</a></p>
+          </figure>
+          <p class="table-hint">横にスクロールすると表の全列を読めます。</p>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="GitLab の運用時の構成">
+            <table>
+              <thead><tr><th scope="col">項目</th><th scope="col">設計案</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">配置</th><td><code>ap-northeast-1</code> のプライベートサブネット。内部 ALB は 2 AZ、GitLab EC2 とデータ EBS は同じ 1 AZ に配置。事前に検証用と運用用の AWS アカウント、VPC、利用権限を確認する。</td></tr>
+                <tr><th scope="row">GitLab</th><td>GitLab Self-Managed の Linux package（EE パッケージ、Free 機能から開始）。対応する Ubuntu LTS と GitLab のパッチ版を導入時に固定し、復旧用に記録する。追加ライセンスは必要な機能と連携要件で判断する。</td></tr>
+                <tr><th scope="row">EC2</th><td>非バースト型、8 vCPU・16 GiB から開始。GitLab 公式の単一ノード基準を起点に、同時操作、バックアップ時の負荷、Git LFS の転送量で見直す。</td></tr>
+                <tr><th scope="row">EBS</th><td>OS 64 GiB、データ 200 GiB の暗号化 gp3 を暫定値とする。データ EBS は <code>/var/opt/gitlab</code> にマウントし、GitLab の導入と起動より先にマウントを保証する。データ EBS をインスタンス終了時に削除しない設定にし、リポジトリ、LFS、添付、バックアップ作業領域の合計から容量を確定する。</td></tr>
+                <tr><th scope="row">IaC と設定</th><td>Terraform が EC2、EBS、ALB、SG、IAM、バックアップ先を管理する。VPC、証明書、DNS は設置先の管理者と調整する。OS の構成手順でパッケージと <code>/etc/gitlab/gitlab.rb</code> を管理し、GitLab の秘密の値は Terraform state、user data、Git に載せない。</td></tr>
+                <tr><th scope="row">拡張条件</th><td>単一ノードの復旧目標で不足する場合は、公式リファレンス構成をもとに PostgreSQL・Redis・Gitaly・オブジェクトストレージの分離と冗長化を設計する。Runner が必要になったら別の実行基盤に配置し、Runner から GitLab へジョブを取りに行く。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>月額見積もりには、EC2 の常時稼働、EBS 容量・性能、ALB、バックアップ S3 と KMS、監視、必要な VPN・NAT・VPC エンドポイントを含めます。Runner と有償ライセンスは要件確定後に加算します。</p>
+          <p><a href="https://docs.gitlab.com/install/requirements/">GitLab 公式の構成要件</a> ／ <a href="https://docs.gitlab.com/administration/reference_architectures/">GitLab リファレンス構成</a> ／ <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/application-load-balancers.html">AWS ALB のサブネット要件</a></p>
+        </section>
+
+        <section aria-labelledby="network">
+          <h2 id="network">接続と認証</h2>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="通信経路と認証方式">
+            <table>
+              <thead><tr><th scope="col">経路</th><th scope="col">設計</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">開発者 → GitLab</th><td>社内ネットワークまたは VPN 経由で内部 ALB の HTTPS 443 に接続。Web UI、Git over HTTPS、LFS は同一ホスト名を使う。一般ユーザーは個別アカウントと MFA、組織の IdP を採用する場合は SSO で認証する。</td></tr>
+                <tr><th scope="row">EKS Worker → GitLab</th><td>Worker からプライベート DNS を解決して HTTPS 443 に接続。別 VPC の場合はルーティングと名前解決を両方用意する。ALB の SG に許可する実際の Pod／ノードの送信元をネットワーク方式に合わせて確認する。</td></tr>
+                <tr><th scope="row">内部 ALB → EC2</th><td>ALB で TLS 終端し、EC2 の HTTP 80 は ALB の SG からのみ許可。<code>external_url</code> は外から使う <code>https://gitlab.example.com</code>（例）、同梱 NGINX は HTTP 80、ALB から元の HTTPS を伝える。ヘルスチェックは <code>/-/readiness</code> を候補とし、ALB 側の Host ヘッダーと監視エンドポイントの IP 許可設定で 200 が返ることを確認する。</td></tr>
+                <tr><th scope="row">運用者 → EC2</th><td>IAM で絞った SSM Session Manager を使用する。EC2 にパブリック IP を付けず、SSH の受信を開けない。SSM エージェントは許可済みの出口または VPC エンドポイントから AWS に接続する。</td></tr>
+                <tr><th scope="row">EC2 → S3・外部依存</th><td>バックアップは S3 Gateway Endpoint 経由を基本とし、書き込み先を IAM とバケットポリシーで限定する。OS・GitLab の更新、SMTP、IdP などは必要な宛先を確定してから許可する。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>GitLab のプライベート DNS 名を内部 ALB に向けます。公開ドメイン配下のホスト名なら、公開 DNS に ACM の検証用 CNAME、プライベート DNS に接続用レコードを置く構成を使えます。証明書を発行するリージョンは ALB と同じにします。社内 CA を使う構成では、開発端末と Worker イメージに信頼ルートを配布します。</p>
+          <p><a href="https://docs.gitlab.com/omnibus/settings/ssl/#configure-a-reverse-proxy-or-load-balancer-ssl-termination">GitLab の外部 TLS 終端</a> ／ <a href="https://docs.gitlab.com/administration/monitoring/health_check/">GitLab のヘルスチェック</a> ／ <a href="https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html">ACM の DNS 検証</a> ／ <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/hosted-zones-private.html">Route 53 のプライベート DNS</a></p>
+        </section>
+
+        <section aria-labelledby="cursor">
+          <h2 id="cursor">Cursor・EKS 連携</h2>
+          <figure class="connection-figure" id="cursor-flow" aria-labelledby="cursor-flow-caption">
+            <figcaption id="cursor-flow-caption">Cursor Web の依頼から GitLab の操作まで</figcaption>
+            <ol class="sequence">
+              <li>
+                <h3>Web で作業を依頼</h3>
+                <div class="diagram-grid" aria-hidden="true">
+                  <span class="diagram-node"><strong>Cursor Web</strong></span>
+                  <span class="diagram-edge edge-control"><span>依頼を送信</span><span class="diagram-arrow"></span></span>
+                  <span class="diagram-node node-control"><strong>Cursor クラウド</strong></span>
+                </div>
+                <p>開発者が Cursor Web で自己ホストの Pool を選び、依頼を送ります。Any-repo Pool で対象の GitLab プロジェクトを指定する方法は、実際のテナントで確認します。</p>
+              </li>
+              <li>
+                <h3>Controller が依頼を引き受ける</h3>
+                <div class="diagram-grid" aria-hidden="true">
+                  <span class="diagram-node"><strong>EKS Controller</strong></span>
+                  <span class="diagram-edge edge-control"><span>Claim</span><span class="diagram-arrow"></span></span>
+                  <span class="diagram-node node-control"><strong>Cursor API</strong></span>
+                </div>
+                <p>常駐 Controller は先に張った外向き接続で待機依頼を見つけ、Cursor API に Claim（引き受け）を送ります。この設計では応答で Worker ID と Cursor セッショントークンを受け取ります。</p>
+              </li>
+              <li>
+                <h3>Kubernetes が Worker Pod を作る</h3>
+                <div class="diagram-grid" aria-hidden="true">
+                  <span class="diagram-node"><strong>EKS Controller</strong></span>
+                  <span class="diagram-edge"><span>Pod 作成要求</span><span class="diagram-arrow"></span></span>
+                  <span class="diagram-node"><strong>Kubernetes API</strong></span>
+                </div>
+                <p>Controller が同じコンテナ内で <code>/hooks/spawn-pod.sh</code> を実行します。スクリプトから Kubernetes API に Pod の作成を要求し、Kubernetes が Worker Pod を配置します。</p>
+              </li>
+              <li>
+                <h3>Worker が Cursor と GitLab に接続する</h3>
+                <div class="diagram-grid worker-links" aria-hidden="true">
+                  <span class="diagram-node"><strong>Worker Pod</strong></span>
+                  <span class="diagram-edge edge-control"><span>外向き<br>HTTPS</span><span class="diagram-arrow"></span></span>
+                  <span class="diagram-node node-control"><strong>Cursor クラウド</strong><small>Cursor セッショントークン</small></span>
+                  <span class="diagram-edge"><span>内部 ALB<br>経由</span><span class="diagram-arrow"></span></span>
+                  <span class="diagram-node node-git"><strong>GitLab</strong><small>GitLab 用の資格情報</small></span>
+                </div>
+                <p>Worker は Cursor セッショントークンで作業指示を受け、結果を返します。ソース取得と作業ブランチへの push には GitLab 用の資格情報を使います。MR を自動作成する場合は、GitLab API の権限も確認します。</p>
+              </li>
+            </ol>
+            <p class="diagram-note"><a href="worker-start-story.html">紙芝居で Controller と起動スクリプトの責任分担を読む</a></p>
+          </figure>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="GitLab 連携機能と検証条件">
+            <table>
+              <thead><tr><th scope="col">実現したいこと</th><th scope="col">設計と受入条件</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Worker が clone・fetch する</th><td>Any-repo Pool を候補とし、基盤側で許可したプロジェクトを Worker の初期化処理で checkout する。プロジェクト単位の読取トークンを使い、実際の Worker Pod から DNS・TLS・認証・clone・LFS・サブモジュールを確認する。</td></tr>
+                <tr><th scope="row">Worker が push・MR を作る</th><td>push が必要なジョブにだけ対象プロジェクトの書込資格情報を付け、作業ブランチへ push する。既定ブランチを保護する。MR を自動作成する場合は、GitLab API 用のプロジェクト権限を別途評価し、対象プロジェクトでのみ許可する。書込トークンは Worker イメージ・Git の URL・ログ・復元用 PVC に保存しない。再開する Pod へ実行時に渡す。</td></tr>
+                <tr><th scope="row">Cursor Web から起動する</th><td>対象テナントでプライベート GitLab のプロジェクトを選んで起動できるか、または Any-repo Pool を選ぶ起動手順で対象を渡せるかを検証する。Web 起動から Claim、Pod 作成、意図したリポジトリの checkout、push、MR、同じチャットからの再開まで通す。クラウド側の API や webhook が要る場合は、採用する接続方式と契約条件を別途確認する。</td></tr>
+                <tr><th scope="row">GitHub から移行する場合</th><td>検証リポジトリ 1 つで始め、履歴・ブランチ・タグ・LFS・権限・保護ルールを比較する。PR や Issue の取り込みは GitHub Importer の対象項目を確認する。CI、webhook、ECR への発行はそれぞれ依存先を確認し、既存 CI が担う処理の移行を個別に判定する。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout warn">
+            <strong>GitLab 単体の運用開始と、Cursor Web の切替は別の判断</strong>
+            <p>この図は Worker が内部から GitLab を使う経路を示します。<a href="figures/gitlab-integration.html">標準連携の通信図</a>には、Cursor から GitLab への接続と、GitLab からの webhook 送信を示しています。<a href="gitlab-cursor-plan.html#choice">EE と有償プランの違い</a>、<a href="gitlab-cursor-plan.html#private">東京での PrivateLink の制約</a>を確認し、対象テナントで受入試験に通ったプロジェクトから切り替えます。</p>
+          </div>
+          <p><a href="https://docs.gitlab.com/user/project/settings/project_access_tokens/">GitLab のプロジェクトアクセストークン</a> ／ <a href="https://docs.gitlab.com/user/project/import/github/">GitHub Importer</a> ／ <a href="https://docs.grok.com/build/agents-window/cloud-agent/self-hosted/pool#any-repo-pools">Any-repo Pool の現行資料</a> ／ <a href="https://docs.grok.com/build/agents-window/integrations/gitlab">GitLab 連携の現行資料</a></p>
+        </section>
+
+        <section aria-labelledby="operations">
+          <h2 id="operations">運用・復旧</h2>
+          <h3>何を保存し、どう復旧するか</h3>
+          <ol>
+            <li><strong>日次バックアップ。</strong> <code>gitlab-backup create</code> で DB・リポジトリ・ローカル保存の LFS や添付を保存します。<code>gitlab-ctl backup-etc</code> で <code>gitlab.rb</code> と <code>gitlab-secrets.json</code> を含む構成を保存します。GitLab の版と EE/CE、採取日時、ハッシュ、各アーカイブの対応を記録します。設定変更・アップグレードの前後にも採取します。</li>
+            <li><strong>S3 への退避。</strong> アプリと構成のアーカイブは SSE-KMS で暗号化し、権限の異なる保存先に置きます。S3 のパブリックアクセスをブロックし、バージョニングと 30 日の保持を初期値とします。GitLab ホストには保管済みバックアップの削除権限を渡さず、復元時は運用ロールに必要な読み取りと復号権限を付与します。将来 GitLab 自体が S3 に LFS や artifacts を置く場合は、それらのバケットも別途保護します。</li>
+            <li><strong>再作成と復旧。</strong> 障害時は同じ版・同じエディションの GitLab を新しい EC2 に用意し、構成と秘密を戻してから対応するアプリのバックアップを復元します。サインイン、Git の読み書き、LFS・添付、暗号化済みの CI 変数などを確認して ALB ターゲットを切り替えます。AZ 障害では別 AZ の EC2 と EBS に復元します。</li>
+          </ol>
+          <p>暫定目標は <strong>RPO 24 時間、RTO 8 時間</strong>。初回導入前と以後四半期ごとに隔離環境で復旧を試し、障害発生時点からどこまで戻れるかと切替までの所要時間を計測します。単一 EC2 のため障害や更新時にはサービス停止が発生します。リージョン障害も復旧対象にする場合は、バックアップのコピー先と復旧用の鍵を別途設計します。</p>
+          <h3>日常監視と担当</h3>
+          <ul>
+            <li><strong>基盤運用者</strong>が ALB の正常ターゲット数・5xx、EC2 の CPU・メモリ・ディスク、バックアップの最終成功時刻を監視します。バックアップが失敗したら通知して再試行し、復旧点が 24 時間より古くなる前に対応します。アップグレードでは GitLab 公式の必須中継バージョンを確認します。</li>
+            <li><strong>GitLab 管理者</strong>が初期管理アカウント、サインアップ制限、MFA、グループとプロジェクトの権限、既定ブランチ保護を管理します。初期管理者が通常作業に使うアカウントは個人名義のアカウントとし、緊急時用の資格情報はアクセスを限定します。</li>
+            <li><strong>Cursor・EKS 管理者</strong>が Pool、Worker のソース取得処理、GitLab 資格情報の配布とローテーション、Cursor Web の受入を担当します。</li>
+          </ul>
+          <p><a href="https://docs.gitlab.com/administration/backup_restore/backup_gitlab/">GitLab のバックアップ範囲</a> ／ <a href="https://docs.gitlab.com/omnibus/settings/backups/">構成ファイルのバックアップ</a> ／ <a href="https://docs.gitlab.com/administration/backup_restore/restore_gitlab/">復元手順とバージョン要件</a> ／ <a href="https://docs.gitlab.com/update/upgrade_paths/">必須アップグレード経路</a></p>
+        </section>
+
+        <section aria-labelledby="rollout">
+          <h2 id="rollout">Phase 4 の構築と受入</h2>
+          <p>着手前に、配置アカウントと VPC、利用者の接続経路、FQDN と証明書、運用担当、想定データ量、許容停止時間を確定します。GitLab を Cursor Web から使う場合は製品・テナント・GitLab ライセンスの条件も確認します。</p>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="構築段階と合格条件">
+            <table>
+              <thead><tr><th scope="col">作業順</th><th scope="col">合格条件</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">1. AWS 基盤を用意</th><td>対象アカウントで Terraform plan をレビュー。DNS と証明書を設定し、VPN と Worker の経路、SSM 管理セッション、承認済みの外向き通信を確認。許可外の経路からの接続は拒否される。</td></tr>
+                <tr><th scope="row">2. GitLab をセットアップ</th><td>バージョンを固定して導入し、再起動後も指定 EBS へ書き込む。空のプライベートプロジェクトで、ログイン・clone・push・MR・既定ブランチの保護を確認する。</td></tr>
+                <tr><th scope="row">3. バックアップと復旧を実証</th><td>S3 のアーカイブから隔離環境を復元し、テストしたコミット、LFS、プロジェクト権限と構成を照合する。復旧点と復旧時間を記録し、通知先にアラートが届く。</td></tr>
+                <tr><th scope="row">4. Cursor／EKS の縦通し</th><td>テストプロジェクトで Worker のアクセスと資格情報の権限を確認。Cursor Web 起動が要件なら Web → Claim → Worker → GitLab → MR → 再開を通し、実際のテナントで証跡を残す。</td></tr>
+                <tr><th scope="row">5. プロジェクトを切替</th><td>移行元がある場合は書き込みを一時停止し、最終同期後に refs、LFS、Issue・MR など対象データを照合する。新 URL と認証を案内し、CI の動作を確認する。問題時は移行先の書き込みを止め、切替後のコミットを退避・照合してから移行元で書き込みを再開する。</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="sources" aria-labelledby="sources">
+          <h2 id="sources">公式資料</h2>
+          <ul>
+            <li><a href="https://docs.gitlab.com/install/package/">GitLab Linux package の導入</a> ／ <a href="https://docs.gitlab.com/runner/">GitLab Runner</a></li>
+            <li><a href="https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html">SSM Session Manager</a> ／ <a href="https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html">Amazon S3 Gateway Endpoint</a></li>
+            <li><a href="gitlab-cursor-plan.html#network">VPN と接続経路</a> ／ <a href="gitlab-cursor-plan.html#trial">Cursor との疎通試験</a></li>
+          </ul>
+        </section>
+        <footer><a class="back" href="gitlab-cursor-plan.html">← GitLab と Cursor の接続計画へ</a></footer>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

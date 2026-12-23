@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Cursor Webの依頼からEKS上のWorker起動までを、準備と責任分担から追う6場面の解説。">
+  <title>Cursor Webの依頼でWorkerが起動するまで | Cursor on EKS</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --ink: #172e35;
+      --muted: #4b6066;
+      --paper: #fff;
+      --background: #f2f6f5;
+      --line: #cedcda;
+      --accent: #086456;
+      --tint: #e3f3ed;
+      --button: #086456;
+      --button-ink: #fff;
+      --panel: #172e35;
+      --panel-ink: #f3f9f7;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #edf7f4;
+        --muted: #bacdc9;
+        --paper: #142529;
+        --background: #0d1c20;
+        --line: #395450;
+        --accent: #99e1cc;
+        --tint: #203d38;
+        --button: #a2e8d4;
+        --button-ink: #12332a;
+        --panel: #0d1c20;
+      }
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--background);
+      font: 16px/1.6 system-ui, -apple-system, "Hiragino Sans", Meiryo, sans-serif;
+      overflow-wrap: anywhere;
+    }
+    :where(a, button, select):focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
+    a { color: var(--accent); text-underline-offset: .2em; }
+    button, select { color: inherit; font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; }
+    code { font: .9em/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; }
+    h1, h2, h3, p, figure, ol, dl, dd { margin: 0; }
+    .skip-link {
+      position: absolute;
+      z-index: 1;
+      inset: 8px auto auto 8px;
+      transform: translateY(-160%);
+      padding: 12px 16px;
+      background: var(--paper);
+    }
+    .skip-link:focus { transform: none; }
+    .shell { width: min(1160px, 100% - 48px); margin-inline: auto; }
+    .page-header { padding-block: 24px 28px; }
+    .back { display: inline-flex; align-items: center; min-height: 44px; font-weight: 650; }
+    h1 { font-size: clamp(1.9rem, 4.5vw, 3.1rem); line-height: 1.25; margin-block: 12px; }
+    .intro { color: var(--muted); max-width: 60rem; }
+    .story {
+      display: grid;
+      grid-template-columns: 226px minmax(0, 1fr);
+      gap: 24px;
+      align-items: start;
+    }
+    .scene-nav, .scene, .notes {
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background: var(--paper);
+    }
+    .scene-nav { padding: 12px; }
+    .scene-nav > p { margin: 4px 8px 12px; font-weight: 700; }
+    .scene-nav ol, .scene-flow { list-style: none; padding: 0; }
+    .scene-nav ol { display: grid; gap: 8px; }
+    .scene-nav a {
+      display: flex;
+      min-height: 44px;
+      gap: 9px;
+      align-items: baseline;
+      padding: 10px 9px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      color: var(--ink);
+      text-decoration: none;
+      line-height: 1.45;
+    }
+    .scene-nav a:hover, .scene-nav a[aria-current="step"] { background: var(--tint); border-color: var(--accent); }
+    .scene-nav a[aria-current="step"] { font-weight: 700; }
+    .scene-nav a span { color: var(--accent); font-variant-numeric: tabular-nums; }
+    .scene-picker { display: none; }
+    .scene {
+      display: grid;
+      gap: 20px;
+      padding: clamp(16px, 3vw, 30px);
+      margin-bottom: 16px;
+      scroll-margin-top: 16px;
+    }
+    .scene h2 { font-size: clamp(1.42rem, 2.9vw, 2rem); line-height: 1.4; }
+    .phase { color: var(--accent); font-weight: 700; margin-bottom: 5px; }
+    .scene header p:last-child { margin-top: 8px; }
+    .scene-flow {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px;
+    }
+    .scene-flow li {
+      position: relative;
+      min-width: 0;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: var(--background);
+    }
+    .scene-flow li:last-child { border-color: var(--accent); background: var(--tint); }
+    .scene-flow li + li::before {
+      content: "";
+      position: absolute;
+      left: -20px;
+      top: calc(50% - 4px);
+      width: 8px;
+      height: 8px;
+      border-top: 2px solid var(--accent);
+      border-right: 2px solid var(--accent);
+      transform: rotate(45deg);
+    }
+    .scene-flow strong, .scene-flow span { display: block; }
+    .scene-flow span, figcaption { color: var(--muted); }
+    figcaption { margin-top: 10px; }
+    .scene-data { display: grid; gap: 10px; }
+    .scene-data > div {
+      display: grid;
+      grid-template-columns: minmax(8rem, 11rem) minmax(0, 1fr);
+      gap: 5px 16px;
+      padding-block: 8px 0;
+      border-top: 1px solid var(--line);
+    }
+    .scene-data dt { font-weight: 700; }
+    .command {
+      margin: 0;
+      padding: 13px 16px;
+      background: var(--panel);
+      color: var(--panel-ink);
+      border-radius: 9px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .scene-controls { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: center; }
+    .scene-controls button, .scene-picker select {
+      min-height: 44px;
+      padding: 8px 12px;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+    .scene-controls button:not(:disabled):hover { border-color: var(--accent); }
+    .scene-controls button:disabled { color: var(--muted); }
+    .scene-controls .next:not(:disabled) {
+      background: var(--button);
+      color: var(--button-ink);
+      border-color: var(--button);
+      font-weight: 700;
+    }
+    .scene-position { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .notes { margin-block: 24px; padding: clamp(16px, 3vw, 24px); }
+    .notes h2 { font-size: 1.26rem; }
+    .notes p { margin-top: 8px; }
+    .references { padding-block: 0 24px; color: var(--muted); }
+    .references ul { display: flex; flex-wrap: wrap; gap: 4px 16px; list-style: none; margin: 0; padding: 0; }
+    .references a { display: inline-flex; align-items: center; min-height: 44px; }
+    @media (max-width: 920px) {
+      .story { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+      .scene-nav ol { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      .shell { width: calc(100% - 32px); }
+      .page-header { padding-block: 12px 20px; }
+      .scene-nav ol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .story[data-enhanced] .scene-nav { display: none; }
+      .story[data-enhanced] .scene-picker { display: grid; gap: 6px; }
+      .scene-picker select { width: 100%; }
+      .scene-flow { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+      .scene-flow li + li::before { left: 21px; top: -14px; transform: rotate(135deg); }
+      .scene-data > div { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media print {
+      :root {
+        color-scheme: light;
+        --ink: #111;
+        --muted: #444;
+        --paper: #fff;
+        --background: #fff;
+        --line: #aaa;
+        --accent: #075549;
+        --tint: #fff;
+        --panel: #fff;
+        --panel-ink: #111;
+      }
+      .shell { width: 100%; }
+      .story { display: block; }
+      .skip-link, .back, .scene-nav, .story[data-enhanced] .scene-picker, .scene-controls { display: none; }
+      .scene[hidden] { display: grid !important; }
+      .scene { break-inside: avoid; }
+      .command { border: 1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">本文へ移動</a>
+  <header class="page-header shell">
+    <a class="back" href="gitlab-self-hosted.html#cursor-flow">← GitLab と EKS Worker の接続図</a>
+    <h1>Cursor Webの依頼で<br>Workerが起動するまで</h1>
+    <p class="intro">Pythonプールに「このリポジトリのテストを実行して」と依頼する例で、準備からWorkerの接続までを追います。公式Helmチャート 0.2.4 を土台にした設計で、実環境での検証はこれからです。</p>
+  </header>
+
+  <main id="main" class="shell">
+    <div class="story">
+      <nav class="scene-nav" aria-label="場面を選ぶ">
+        <p>場面を選ぶ</p>
+        <ol>
+          <li><a href="#prepare"><span>01</span> 導入準備</a></li>
+          <li><a href="#web"><span>02</span> Webで依頼</a></li>
+          <li><a href="#claim"><span>03</span> Controllerが引き受ける</a></li>
+          <li><a href="#hook"><span>04</span> スクリプトを実行</a></li>
+          <li><a href="#create"><span>05</span> Worker Podを作成</a></li>
+          <li><a href="#start"><span>06</span> Workerが接続</a></li>
+        </ol>
+      </nav>
+      <div class="scene-picker">
+        <label for="scene-select">場面を選ぶ</label>
+        <select id="scene-select"></select>
+      </div>
+      <div class="story-pages">
+        <section class="scene" id="prepare" aria-labelledby="prepare-title">
+          <header>
+            <p class="phase">導入時</p>
+            <h2 id="prepare-title" tabindex="-1">スクリプトをControllerに届ける</h2>
+            <p><code>spawn-pod.sh</code> の元は、Cursorが公開したHelmチャートの <code>chart/templates/configmap.yaml</code> にあります。企業の基盤担当がチャートを導入する時点で、Controllerが使えるファイルになります。</p>
+          </header>
+          <figure>
+            <ol class="scene-flow">
+              <li><strong>公式チャート</strong><span>Cursorがスクリプトの元を公開</span></li>
+              <li><strong>EKSのConfigMap</strong><span>基盤担当の導入操作でHelmがスクリプトを格納</span></li>
+              <li><strong>Controllerコンテナ</strong><span>Kubernetesが <code>/hooks/spawn-pod.sh</code> としてマウント</span></li>
+            </ol>
+            <figcaption>チャートのDeploymentには、ConfigMapのマウント先とControllerの起動引数 <code>--spawn /hooks/spawn-pod.sh</code> が定義されています。</figcaption>
+          </figure>
+          <dl class="scene-data">
+            <div><dt>Cursorが用意</dt><dd>ControllerとWorkerを動かすCLI、公式チャート、標準の <code>spawn-pod.sh</code> を提供します。</dd></div>
+            <div><dt>企業の基盤担当が用意</dt><dd>導入前にEKSと権限を設定し、Controller用のイメージにはCLIと <code>kubectl</code> を、Worker用のイメージにはCLIとPythonの実行環境を入れてECRに登録します。Helmのvaluesで使うイメージを指定し、二重起動防止と作業ごとのイメージ固定をhookに追加して導入します。</dd></div>
+            <div><dt>企業のCursor管理者が準備</dt><dd>Cursor側のプールと認証設定を整えます。基盤担当は管理用のキーをControllerに供給し、Helm側のプール名をCursor側に合わせます。</dd></div>
+          </dl>
+        </section>
+
+        <section class="scene" id="web" aria-labelledby="web-title">
+          <header>
+            <p class="phase">依頼を送信</p>
+            <h2 id="web-title" tabindex="-1">ユーザーがWebで作業を依頼する</h2>
+            <p>ユーザーがCursor WebでリポジトリとPythonプールを選び、「このリポジトリのテストを実行して」と送信します。</p>
+          </header>
+          <figure>
+            <ol class="scene-flow">
+              <li><strong>ユーザー</strong><span>リポジトリとプールを選ぶ</span></li>
+              <li><strong>Cursor Web</strong><span>作業内容を送信する</span></li>
+              <li><strong>Cursor Cloud</strong><span>Pythonプール宛ての依頼を待機させる</span></li>
+            </ol>
+          </figure>
+          <dl class="scene-data">
+            <div><dt>誰の責任か</dt><dd>ユーザーは依頼内容と対象を選びます。依頼の受付とプールへの振り分けはCursor側が担います。</dd></div>
+            <div><dt>この時点のEKS</dt><dd>Controllerが先に稼働しており、この依頼のWorker Podはこれから作成されます。</dd></div>
+          </dl>
+        </section>
+
+        <section class="scene" id="claim" aria-labelledby="claim-title">
+          <header>
+            <p class="phase">依頼の割り当て</p>
+            <h2 id="claim-title" tabindex="-1">Controllerが依頼を引き受ける</h2>
+            <p>EKSのControllerは、自分からCursorに接続してPythonプールの依頼を監視しています。待機中の依頼を見つけると、Cursor APIに「この依頼を引き受ける」と伝えます。この割り当てをClaimと呼びます。</p>
+          </header>
+          <figure>
+            <ol class="scene-flow">
+              <li><strong>Controller</strong><span>Cursor APIへ接続し、依頼を監視</span></li>
+              <li><strong>Cursor API</strong><span>Claimを受け付け、セッショントークンを発行</span></li>
+              <li><strong>Controller</strong><span>Worker IDとセッショントークンを受け取る</span></li>
+            </ol>
+          </figure>
+          <dl class="scene-data">
+            <div><dt>誰の責任か</dt><dd>接続とClaimの処理はCursor製CLIが担います。割り当ての管理とトークン発行はCursor側が担います。企業の基盤担当はControllerの稼働と、EKSからCursorに出る通信経路を管理します。</dd></div>
+          </dl>
+        </section>
+
+        <section class="scene" id="hook" aria-labelledby="hook-title">
+          <header>
+            <p class="phase">Controllerコンテナ内</p>
+            <h2 id="hook-title" tabindex="-1">ControllerのCLIがシェルを起動する</h2>
+            <p>Claimが成立すると、常駐している <code>agent worker controller</code> が、<strong>同じコンテナ内で</strong> <code>/hooks/spawn-pod.sh</code> を子プロセスとして起動します。</p>
+          </header>
+          <figure>
+            <ol class="scene-flow">
+              <li><strong>親プロセス</strong><span><code>agent worker controller</code></span></li>
+              <li><strong>環境変数を渡す</strong><span>Worker ID、プール名、セッショントークンなど</span></li>
+              <li><strong>子プロセス</strong><span>シェルが <code>/hooks/spawn-pod.sh</code> を実行</span></li>
+            </ol>
+            <figcaption>ControllerがWorker IDを環境変数にセットして呼び出すイメージです。実際の認証情報や他の入力は省略しています。</figcaption>
+          </figure>
+          <pre class="command"><code>CURSOR_AGENT_WORKER_ID=worker-123 /hooks/spawn-pod.sh</code></pre>
+          <dl class="scene-data">
+            <div><dt>誰の責任か</dt><dd>呼び出すタイミングと環境変数はCursor製CLIが受け持ちます。呼ばれたときの処理は導入済みのスクリプトが決めます。公式部分はCursor提供で、今回追加する復元用の処理は企業の基盤担当が保守します。</dd></div>
+          </dl>
+        </section>
+
+        <section class="scene" id="create" aria-labelledby="create-title">
+          <header>
+            <p class="phase">Kubernetes APIへの作成要求</p>
+            <h2 id="create-title" tabindex="-1">スクリプトがWorker Podを作る</h2>
+            <p>スクリプトはチャートが用意したひな形を読み、Worker IDやイメージ、保存領域の参照を反映します。Controllerコンテナ内の <code>kubectl</code> を実行し、Kubernetes APIへPodの作成を依頼します。</p>
+          </header>
+          <figure>
+            <ol class="scene-flow">
+              <li><strong><code>spawn-pod.sh</code></strong><span>Worker用の定義を組み立てる</span></li>
+              <li><strong><code>kubectl</code></strong><span>ControllerのServiceAccountでAPIを呼ぶ</span></li>
+              <li><strong>Kubernetes API</strong><span>権限とポリシーを検査し、Worker Podを受理</span></li>
+            </ol>
+          </figure>
+          <dl class="scene-data">
+            <div><dt>何が作られるか</dt><dd>今回の設定では、初回に作業用PVCを確保し、Podがその領域を使うよう指定します。Podの作成後、スクリプトがそのPodに紐づく認証用Secretを作ります。再開時は既存のPVCを使います。</dd></div>
+            <div><dt>誰の責任か</dt><dd>作成を要求するのはhookです。許可を決めるRBACやポリシーは基盤担当が設定し、Kubernetesがそれを適用します。</dd></div>
+          </dl>
+        </section>
+
+        <section class="scene" id="start" aria-labelledby="start-title">
+          <header>
+            <p class="phase">EKSノード上</p>
+            <h2 id="start-title" tabindex="-1">Workerが起動し、Cursorに接続する</h2>
+            <p>KubernetesがPodの配置先を選び、EKSノードが必要に応じてECRからイメージを取得してコンテナを起動します。Worker内のCursor CLIはPodにマウントされたセッショントークンでCursorへ接続します。</p>
+          </header>
+          <figure>
+            <ol class="scene-flow">
+              <li><strong>Kubernetes</strong><span>Worker Podの配置先を選ぶ</span></li>
+              <li><strong>EKSノード</strong><span>イメージを用意し、作業領域とSecretをマウントして起動</span></li>
+              <li><strong>Worker内のCursor CLI</strong><span>Cursorへ接続し、作業指示を受ける</span></li>
+            </ol>
+            <figcaption>ここから先のファイル編集やテストコマンドは、Workerコンテナの中で実行されます。</figcaption>
+          </figure>
+          <dl class="scene-data">
+            <div><dt>起動コマンドの出どころ</dt><dd>Workerの起動コマンドは公式チャートのPodひな形にあり、実行するCLIは基盤担当が事前に作ったWorkerイメージに入っています。</dd></div>
+            <div><dt>誰の責任か</dt><dd>配置とコンテナ起動はKubernetesが担います。Workerからの接続と作業実行はCursor製CLIが担います。企業の基盤担当はイメージ・容量・ストレージ・出口通信を管理します。</dd></div>
+          </dl>
+        </section>
+
+        <nav class="scene-controls" aria-label="前後の場面へ移動" hidden>
+          <button type="button" data-previous>← 前の場面</button>
+          <span class="scene-position" aria-live="polite"></span>
+          <button type="button" class="next" data-next>次の場面 →</button>
+        </nav>
+      </div>
+    </div>
+
+    <aside class="notes" aria-labelledby="lab-title">
+      <h2 id="lab-title">Worker の起動と再開をどう試すか</h2>
+      <p>検証担当がrunnerにhookをマウントし、検証用の <code>run_hook.sh</code> からダミーのWorker IDとトークンを渡して <a href="#hook">場面04のスクリプト</a>を直接呼びます。まず EKS 上での Pod の生成・再開を検証し、その後に Web からの依頼と実認証を含む一連の流れを確認します。</p>
+      <p><a href="gitlab-cursor-plan.html#worker">Worker の試験手順を読む</a></p>
+    </aside>
+
+    <footer class="references" aria-label="参照資料">
+      <ul>
+        <li><a href="https://github.com/anysphere/k8s-workers/blob/7e12775f0feb923a699a9e834a9c7f209b1f44a1/chart/templates/configmap.yaml#L12">公式チャートのhook</a></li>
+        <li><a href="https://github.com/anysphere/k8s-workers/blob/7e12775f0feb923a699a9e834a9c7f209b1f44a1/chart/templates/deployment.yaml">公式チャートのDeployment</a></li>
+        <li><a href="https://github.com/anysphere/k8s-workers/blob/7e12775f0feb923a699a9e834a9c7f209b1f44a1/README.md">公式チャートのREADME</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/">KubernetesのPod配置</a></li>
+        <li><a href="gitlab-self-hosted.html#cursor">Worker の保存と再開の条件</a></li>
+      </ul>
+    </footer>
+  </main>
+
+  <script>
+    const story = document.querySelector('.story');
+    const scenes = Array.from(story.querySelectorAll('.scene'));
+    const links = Array.from(story.querySelectorAll('.scene-nav a'));
+    const picker = story.querySelector('#scene-select');
+    const controls = story.querySelector('.scene-controls');
+    const previous = controls.querySelector('[data-previous]');
+    const next = controls.querySelector('[data-next]');
+    const position = controls.querySelector('.scene-position');
+    let currentIndex = 0;
+
+    function showScene(index, moveFocus = false) {
+      currentIndex = index;
+      scenes.forEach((scene, sceneIndex) => {
+        const active = sceneIndex === index;
+        scene.hidden = !active;
+        if (active) links[sceneIndex].setAttribute('aria-current', 'step');
+        else links[sceneIndex].removeAttribute('aria-current');
+      });
+      picker.value = scenes[index].id;
+      position.textContent = `${index + 1} / ${scenes.length}`;
+      previous.disabled = index === 0;
+      next.disabled = index === scenes.length - 1;
+      if (moveFocus) {
+        const activeScene = scenes[index];
+        activeScene.querySelector('h2').focus({ preventScroll: true });
+        activeScene.scrollIntoView({ block: 'start' });
+      }
+    }
+
+    function sceneIndexFromHash() {
+      return scenes.findIndex(scene => location.hash === `#${scene.id}`);
+    }
+
+    links.forEach((link, index) => picker.add(new Option(link.textContent.trim(), scenes[index].id)));
+    picker.addEventListener('change', () => { location.hash = picker.value; });
+    previous.addEventListener('click', () => { location.hash = scenes[currentIndex - 1].id; });
+    next.addEventListener('click', () => { location.hash = scenes[currentIndex + 1].id; });
+    addEventListener('hashchange', () => {
+      const index = sceneIndexFromHash();
+      if (index >= 0) showScene(index, true);
+      else if (!location.hash) showScene(0);
+    });
+
+    const initialIndex = sceneIndexFromHash();
+    showScene(Math.max(initialIndex, 0), initialIndex >= 0);
+    story.dataset.enhanced = 'true';
+    controls.hidden = false;
+  </script>
+</body>
+</html>
