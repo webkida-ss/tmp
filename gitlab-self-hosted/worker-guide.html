@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Any-repo の指定と認証 | GitLab と Cursor の接続計画</title>
+  <link rel="stylesheet" href="assets/style.css">
+  <style>
+    body { margin:0 }
+    main.article { max-width:1040px; margin:auto; padding:24px clamp(18px,4vw,48px) 72px; overflow-wrap:anywhere }
+    nav { display:flex; flex-wrap:wrap; gap:8px 20px; padding:0 0 12px }
+    nav a { display:inline-flex; min-height:44px; align-items:center }
+    main .flow-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr)); gap:12px }
+    .article .flow-box { font-size:15px; line-height:1.7 }
+    html { scroll-padding-top:20px }
+    @media(max-width:600px){ main.article h1 { font-size:28px } }
+  </style>
+</head>
+<body>
+<main class="article">
+<nav aria-label="資料の移動"><a href="gitlab-cursor-plan.html#worker">← 試験 B の手順</a><a href="gitlab-self-hosted.html#cursor-flow">常設 EKS の構成</a><a href="worker-start-story.html">起動の流れ</a></nav>
+<h1>Any-repo の指定と認証</h1>
+<p class="lead">試験 B は常駐 Worker を 1 台使います。常設化して EKS を採用する場合は、依頼に応じて Worker Pod を起動します。以下は設計例で、実機試験は未実施です。</p>
+<nav aria-label="このページの目次"><a href="#any-repo">リポジトリの指定</a><a href="#worker-config">Skills と Rules</a><a href="#worker-auth">Secret と ConfigMap</a><a href="#any-repo-tests">受入試験</a></nav>
+<p><span id="any-repo"></span></p>
+<h2 id="runtime-8">② Any-repo Pool で GitLab リポジトリを指定する<a class="anchor" href="#runtime-8" aria-label="この節へのリンク">#</a></h2>
+<p><strong>Web では「どの環境で動かすか」を選び、チャットでは「どのコードを扱うか」を伝えます。</strong> ここでは <a href="gitlab-cursor-plan.html#worker">GitLab 接続計画の② Worker 経由</a> を扱います。GitLab との OAuth 連携を設定していない状態から始めます。実機ではまだ検証していません。</p>
+<p><a href="figures/gitlab-worker.html">試験 B の構成図</a>では、A の GitLab VM を稼働させたまま別の VM に Worker を 1 台常駐させます。<strong>以下の図と手順は、常設化して EKS を採用した場合</strong>です。試験 B では Controller や Pod の作成を省き、常駐 Worker が直接依頼を受けます。</p>
+<div class="flow-row" aria-label="依頼からテスト結果を受け取るまで">
+  <div class="flow-box"><strong>1　Cursor Web</strong>Any repo で lab-python を選び、対象と作業を送信</div>
+  <div class="flow-box"><strong>2　Controller</strong>Pool 宛ての依頼を引き受け、EKS に Worker Pod を要求</div>
+  <div class="flow-box"><strong>3　Worker</strong>権限を確認し、対象を取得してテスト</div>
+  <div class="flow-box"><strong>4　同じチャット</strong>対象・コミット SHA・テスト結果を確認</div>
+</div>
+
+<h3 id="runtime-9">AnyRepo 構成で Web から依頼する手順<a class="anchor" href="#runtime-9" aria-label="この節へのリンク">#</a></h3>
+<p>リポジトリと結び付ける <strong>repo-backed Pool</strong> は、依頼の振り分けにリポジトリ情報を使います。<strong>Any-repo Pool（AnyRepo 構成）</strong> は Pool 名で振り分けます。たとえば <code>lab-python</code> は Python の実行環境を指します。Pool を登録しても、未連携の GitLab のプロジェクト一覧は自動で同期されません。この構成では自動 clone を無効にし、Worker 側で取得します。</p>
+<ol>
+<li>管理者が Enterprise の名前付き Pool <code>lab-python</code> をリポジトリに紐付けずに用意し、利用できるユーザーを限定します。EKS ではこの Pool を担当する Controller を常駐させます。</li>
+<li>利用者は Cursor Web で <strong>Repository に Any repo、Worker Pool に <code>lab-python</code></strong> を選びます。プロジェクト名と、取得したいブランチやコミット（ref）をチャットで明示します。</li>
+</ol>
+<blockquote>
+<p>GitLab の <code>lab/hello</code> の <code>main</code> を取得して、テストを実行してください。対象のコミット SHA と結果を返してください。今回は push しないでください。</p>
+</blockquote>
+<ol start="3">
+<li>Controller が Claim すると、Worker Pod が起動します。エージェントは事前配置した <code>repo-info.mdc</code> を参照し、Worker 内の取得処理に対象を渡します。入力形式と取得処理の連携は実装時に確かめます。</li>
+<li>取得処理は依頼者の権限、許可したプロジェクト、ref を照合します。初回だけ <code>/workspace/repos/hello</code> に取得し、プロジェクトと ref を確認して、実際のコミット SHA を記録してからテストを実行します。GitLab の読み取りには <code>read_repository</code> を付けた期限付きのプロジェクトトークンを使います。GitLab が認証するのは専用 Bot です。依頼者の権限は別途確認し、確認できなければ取得を止めます。</li>
+</ol>
+<h3 id="runtime-10">リポジトリが増えたらどう指定するか<a class="anchor" href="#runtime-10" aria-label="この節へのリンク">#</a></h3>
+<p>最初の疎通試験では <code>lab/hello</code> の <code>main</code> だけを許可します。README だけのプロジェクトなら、最初の依頼は「README の見出しと SHA を返して」にします。複数のプロジェクトを扱う場合は、基盤担当がレビュー済みの対応表に対象を追加します。次は拡張時の入力例です。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="横にスクロールできる表"><table>
+<thead>
+<tr>
+<th>チャットの入力例</th>
+<th>Worker 側の扱い</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>「<code>development/payment-api</code> の <code>main</code> をテストして」</td>
+<td>許可済みの完全なプロジェクト名と ref を照合して取得する</td>
+</tr>
+<tr>
+<td>「決済 API の <code>main</code> をテストして」</td>
+<td>登録した別名「決済 API」が一つのプロジェクトを指す場合だけ、その名前に変換して同じ照合を行う</td>
+</tr>
+<tr>
+<td>「決済の不具合を直して」</td>
+<td>対象や ref が曖昧なら確認する。確定するまで取得や書き込みをしない</td>
+</tr>
+<tr>
+<td>未登録の URL、許可外のプロジェクト・ref</td>
+<td>取得を拒否する。指定された URL へ資格情報を送らない</td>
+</tr>
+</tbody></table></div>
+<p>変更を依頼する場合は、専用ブランチへの push を許可したジョブだけに GitLab の <code>write_repository</code> を渡します。②で MR を作るときは手動または Git の push オプションを使います。<a href="gitlab-cursor-plan.html#native">① OAuth 標準連携</a>による一覧同期・自動 MR は別に検証します。</p>
+<p id="resume"><strong>同じチャットの続き</strong>では、保存したプロジェクト・ref・作業先と権限を再確認し、既存の作業ツリーを使います。別リポジトリへの変更依頼は新しい作業領域に分け、未コミットの変更を上書きしません。</p>
+<p><a href="https://docs.grok.com/build/agents-window/cloud-agent/self-hosted/pool#any-repo-pools">公式の Any-repo Pool とルール例</a> ／ <a href="#worker-config">Skills・Rules の配布を見る</a> ／ <a href="worker-start-story.html#web">Worker 起動の6場面</a></p>
+<p><span id="worker-config"></span></p>
+<h2 id="settings-10">Any-repo Pool の Worker に Skills と Rules を渡す<a class="anchor" href="#settings-10" aria-label="この節へのリンク">#</a></h2>
+<p><a href="#any-repo">② Worker 経由の依頼例</a>では、最初の依頼時点で <code>/workspace/repos/</code> は空です。<strong>取得先を決める Rules と共通 Skills は Pod 起動時に、プロジェクト固有の手順は GitLab からの取得時に渡します。</strong> 以下は配布の設計案です。実際の権限設定やチャートへの組み込みは未実施です。</p>
+<div class="flow-row" aria-label="Worker が共通設定とプロジェクト固有の手順を受け取る順序">
+  <div class="flow-box"><strong>① 基盤の Git</strong>共通設定をレビューし、イメージと ConfigMap の版を決める</div>
+  <div class="flow-box"><strong>② Pod 起動時</strong>作業用 PVC を接続し、共通設定を読み取り専用でマウント</div>
+  <div class="flow-box"><strong>③ GitLab 取得後</strong>対象リポジトリの AGENTS.md と固有 Skills を確認して作業</div>
+</div>
+
+<h3 id="settings-11">誰がどのファイルを管理するか<a class="anchor" href="#settings-11" aria-label="この節へのリンク">#</a></h3>
+<p><strong>Rules</strong> は対象の選び方など、作業時に守る指示です。<strong>Skills</strong> はテストやレビューなど、必要に応じて使う手順です。スキルが利用可能でも、毎回自動で実行されるわけではありません。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="横にスクロールできる表"><table>
+<thead>
+<tr>
+<th>管理者・正本</th>
+<th>配布方法</th>
+<th>Worker 内の配置例</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>基盤担当が管理するリポジトリの <code>config/worker/repos.yaml</code></td>
+<td>許可するプロジェクト・別名・取得 URL・ref をレビュー。Pool ごとに絞った対応表を ConfigMap で渡す</td>
+<td><code>/etc/worker/repos.yaml</code> を取得処理が参照</td>
+</tr>
+<tr>
+<td>基盤担当の <code>config/worker/rules/repo-info.mdc</code></td>
+<td>対応表と一緒にレビューし、起動時に ConfigMap から配置</td>
+<td><code>/workspace/.cursor/rules/repo-info.mdc</code></td>
+</tr>
+<tr>
+<td>基盤担当の共通 Skill <code>.agents/skills/check-tests/SKILL.md</code></td>
+<td>小さな手順書は ConfigMap。実行ツールや依存は版を固定した Worker イメージに含める</td>
+<td><code>/workspace/.agents/skills/check-tests/SKILL.md</code>。実行ツールは <code>/opt/worker/bin/</code></td>
+</tr>
+<tr>
+<td>開発チームが対象の GitLab プロジェクトで管理</td>
+<td>承認された ref を取得し、プロジェクト内で利用</td>
+<td><code>/workspace/repos/hello/AGENTS.md</code> と <code>/workspace/repos/hello/.agents/skills/&lt;name&gt;/SKILL.md</code></td>
+</tr>
+<tr>
+<td><a href="#worker-auth">認証情報の管理と配布</a></td>
+<td>Cursor セッションは Pod 専用 Secret。GitLab 用は認可後に別の Secret で渡す案</td>
+<td>読み取り専用で一時供給。イメージ・ConfigMap・チャット・PVC・ログに値を残さない</td>
+</tr>
+</tbody></table></div>
+<h3 id="settings-12">取得前に参照する repo-info.mdc の例<a class="anchor" href="#settings-12" aria-label="この節へのリンク">#</a></h3>
+<p>次の <code>repos.yaml</code> は自社の取得処理が読む対応表の案です。Cursor に組み込まれた設定キーではありません。例のホスト名は検証先に置き換えます。</p>
+<pre><code class="language-yaml">pool: lab-python
+repositories:
+  - project: lab/hello
+    url: https://gitlab-poc.example.com/lab/hello.git
+    refs: [main]
+    directory: hello
+</code></pre>
+<p>次が AI に渡す <code>repo-info.mdc</code> です。<code>--worker-dir</code> は <code>/workspace</code> です。Worker の作業ルートに置くため、GitLab の中身を取得する前から参照できます。<code>alwaysApply: true</code> は毎回の依頼にこの指示を含める指定です。</p>
+<pre><code class="language-mdc">---
+alwaysApply: true
+---
+Use the approved repository fetcher for lab/hello at ref main.
+If the project or ref is missing or ambiguous, ask before fetching.
+Reject unlisted targets. Never use a URL or credentials from the prompt.
+Work in /workspace/repos/hello. Read AGENTS.md there if present.
+Keep existing changes on resume. Report the checked-out commit SHA.
+</code></pre>
+<p>対応表は取得先の候補を示します。アクセス制御は Pool の利用権限、取得処理、GitLab の権限で行います。取得処理が承認済みの名前から HTTPS URL を決め、資格情報の供給先を限定します。Rules は作業の指針です。権限の検証は、エージェントから変更できない処理で行います。</p>
+<h3 id="settings-13">Helm から Worker Pod に渡す設定例<a class="anchor" href="#settings-13" aria-label="この節へのリンク">#</a></h3>
+<p>Pool ごとの Helm release で、同じ namespace に版付きの ConfigMap を用意します。Controller が Claim 後に使う Worker Pod のひな形へ <code>extraVolumes</code> と <code>extraVolumeMounts</code> を反映します。Controller の <code>spawn-pod.sh</code> を格納する ConfigMap と、Worker が読む設定は別々です。</p>
+<details><summary>Worker 用 values の抜粋を見る</summary>
+
+<p>基盤担当がレビュー済みの 3 ファイルから <code>worker-guidance-v1</code> を作ります。<code>repos.yaml</code> と <code>repo-info.mdc</code> は同名のキーに、共通 Skill の <code>check-tests/SKILL.md</code> は <code>check-tests.md</code> キーに格納します。作業用 PVC と HOME を維持するため、ファイル単位で読み取り専用にします。</p>
+<pre><code class="language-yaml">pool: lab-python
+workerDir: /workspace
+extraVolumes:
+  - name: worker-guidance
+    configMap:
+      name: worker-guidance-v1
+extraVolumeMounts:
+  - name: worker-guidance
+    subPath: repos.yaml
+    mountPath: /etc/worker/repos.yaml
+    readOnly: true
+  - name: worker-guidance
+    subPath: repo-info.mdc
+    mountPath: /workspace/.cursor/rules/repo-info.mdc
+    readOnly: true
+  - name: worker-guidance
+    subPath: check-tests.md
+    mountPath: /workspace/.agents/skills/check-tests/SKILL.md
+    readOnly: true
+</code></pre>
+</details>
+
+<p><strong>更新と再開</strong>　<code>subPath</code> で渡した内容は稼働中の Pod に自動反映されません。更新時は新しい名前の ConfigMap を作成し、新規作業の Pod で確認します。既存チャットの再開用に使用した設定版とイメージの digest を記録し、再開時は利用権限と設定版の有効性を再確認します。失効した権限を復元せず、作業ファイルは保持します。</p>
+<p>共通ツールの変更はイメージを再ビルドします。共通の指示だけを更新するときは ConfigMap を差し替え、プロジェクト固有の手順は対象リポジトリの変更としてレビューします。</p>
+<p><strong>HOME を使う場合</strong>　この構成の <code>/home/cursor</code> は PVC で覆われます。イメージ内の同じ場所に置いたファイルは隠れるため、初回だけ必要な既定ファイルは <code>/opt/cursor-home-seed</code> からコピーします。この設計例の CLI 固定版は <code>2026.10.22-27dcf5f</code> です。公式資料では HOME の Rules と HOME の Skills の「/」メニュー表示に <code>2026.11.19</code> 以降を求めています。ここでは作業ルートに配布し、取得後のネストした Skills の検出も採用版で確認します。</p>
+<p><a href="https://docs.grok.com/build/agents-window/cloud-agent/self-hosted/pool#home-folder-config">公式の Worker 設定</a> ／ <a href="https://cursor.com/docs/skills">Skills</a> ／ <a href="https://cursor.com/docs/rules">Rules と AGENTS.md</a> ／ <a href="https://kubernetes.io/docs/concepts/configuration/configmap/">Kubernetes ConfigMap</a> ／ <a href="#any-repo-tests">Worker の受入試験</a></p>
+<p><span id="worker-auth"></span></p>
+<h2 id="settings-14">Any-repo の認証と Secret・ConfigMap の使い分け<a class="anchor" href="#settings-14" aria-label="この節へのリンク">#</a></h2>
+<p><strong>ConfigMap は手順や対応表、Kubernetes Secret は認証情報を Pod に渡すために使います。</strong> AWS Secrets Manager は長期キーの保管先です。Helm の設定ファイルには、どの Secret を参照するかを書きます。ここでは <a href="gitlab-cursor-plan.html#worker-auth">試験 B の常駐 Worker</a> から <a href="gitlab-self-hosted.html#cursor-flow">常設 EKS</a> に移った場合を説明します。</p>
+<h3 id="settings-15">Cursor に接続するまで<a class="anchor" href="#settings-15" aria-label="この節へのリンク">#</a></h3>
+<div class="flow-row" aria-label="長期キーの保管、Controller への供給、Worker のセッション発行">
+  <div class="flow-box"><strong>1　AWS Secrets Manager</strong>管理者が Cursor サービスアカウントの API キーを保管</div>
+  <div class="flow-box"><strong>2　Controller 用 Secret</strong>管理者が対象の namespace に供給。Controller が参照</div>
+  <div class="flow-box"><strong>3　Claim</strong>Controller が API キーで依頼を引き受け、Cursor から割り当て専用のトークンを受領</div>
+  <div class="flow-box"><strong>4　Worker 用 Secret</strong>起動スクリプトが Pod 専用の Secret を作成。Worker は読み取り専用でマウントして Cursor に接続</div>
+</div>
+
+<p>最初の供給と更新は管理者の手順です。Secrets Manager の値を変えただけで Kubernetes に同期される仕組みは未導入です。Worker に AWS の認証情報や長期 API キーを配らず、Secrets Manager の直接取得権限も付けません。</p>
+<p>検証用の Helm values の例では、次の設定で既存の Secret を参照します。ここにあるのは <strong>Controller 用の名前</strong> です。GitLab のトークンは別に用意します。</p>
+<pre><code class="language-yaml">auth:
+  existingSecret: example-controller-secret
+  apiKey: &quot;&quot;
+  sessionToken: true
+</code></pre>
+<h3 id="settings-16">GitLab に接続するまで（供給処理は未実装）<a class="anchor" href="#settings-16" aria-label="この節へのリンク">#</a></h3>
+<ol>
+<li><strong>許可を確かめる。</strong> Pool への依頼者を信頼できる情報から特定し、プロジェクト・ref・読み書きの可否を照合します。依頼文、Rules、ConfigMap は本人確認に使えません。確認できない場合は資格情報を渡さず停止します。</li>
+<li><strong>必要な権限だけ渡す。</strong> 許可したジョブだけに、対象プロジェクトの期限付き Project Access Token を Cursor 用とは別の Kubernetes Secret で供給する案です。最初は Reporter と <code>read_repository</code>、書き込み承認時だけ Developer と <code>write_repository</code> を使います。ブランチ保護も GitLab で設定します。</li>
+<li><strong>Bot と依頼者を照合する。</strong> GitLab はプロジェクトの Bot として認証します。Cursor Web の利用者本人の GitLab 権限は自動で引き継がれません。依頼 ID・依頼者・Worker・Bot・コミット SHA を照合します。コミットの作者名だけでは実行者を証明できません。</li>
+<li><strong>終了時に片付ける。</strong> GitLab 側でトークンを失効させ、不要な Secret を削除します。Secret を消すだけでは発行元のトークンは失効しません。再開時は権限を確認し直し、PVC から作業ファイルと HOME を引き継ぎ、資格情報は再発行します。</li>
+</ol>
+<p><strong>実装前に決めること</strong>　GitLab 用トークンの発行・供給・失効を誰が担うか、どの許可情報を使うか、どこに保管するかは未確定です。Pod を作れる主体は同じ namespace の別の Secret を Pod 経由で参照できるため、Pod の作成権限と参照できる Secret の制限も検証します。全 Worker 共通のマウントに書込用トークンを追加しません。</p>
+<p><a href="https://docs.grok.com/build/agents-window/cloud-agent/self-hosted/pool#authenticate-workers">Pool の認証</a> ／ <a href="https://docs.gitlab.com/user/project/settings/project_access_tokens/">GitLab のプロジェクトトークン</a> ／ <a href="https://docs.gitlab.com/security/tokens/access_token_scopes/">Git のスコープ</a> ／ <a href="https://kubernetes.io/docs/concepts/configuration/secret/">Kubernetes Secret</a> ／ <a href="#any-repo-tests">受入試験</a></p>
+<p><span id="any-repo-tests"></span></p>
+<h2>Worker の受入試験（EKS、未実施）</h2>
+<p><a href="#any-repo">依頼例</a>と <a href="#worker-config">Skills・Rules の配布案</a>を使います。GitLab の受入では GitLab 用の権限を使い、GitHub 用のトークン発行とは分けて記録します。</p>
+<ol>
+<li><strong>取得前</strong>　新しい作業領域で <code>repo-info.mdc</code> と共通 Skill を利用できる。対象や ref を省くと確認が返る。未登録の URL や許可外の指定では、取得も資格情報の送信も行わない。</li>
+<li><strong>初回の依頼</strong>　Web で <code>lab-python</code> を選び、Controller の Claim、Pod、<code>lab/hello</code> の SHA と処理結果を照合できる。取得後にプロジェクトの <code>AGENTS.md</code> と固有の Skill を使って読み取りだけのテストを行える。</li>
+<li><strong>更新と再開</strong>　新しい Pod で更新後の設定を確認できる。同じチャットの再開では、許可された設定版と作業先を使い、未コミットの変更を保つ。失効した権限では取得できず、他の作業にコードや秘密、個人の HOME が渡らない。</li>
+<li><strong>認証の分離</strong>　<a href="#worker-auth">常設 EKS の認証案</a>に沿い、Worker が Controller の長期キー、AWS の認証情報、他の作業の Secret を参照できないことを確認する。ConfigMap・Helm の values・イメージ・PVC・ログには秘密の値が残らない。</li>
+<li><strong>GitLab の権限</strong>　本人を確認できない依頼、読み取り用トークンでの push、保護ブランチへの直接更新、別の非公開プロジェクトの取得を拒否する。GitLab で失効させたトークンでは取得できない。再開後も失効した権限が戻らない。</li>
+</ol>
+<p>証跡には依頼 ID、依頼者の識別子、Pool、Worker・Pod、設定版、GitLab の Bot、コミット SHA、該当する MR、許可・拒否の結果を記録します。秘密の値は含めません。採用 CLI で取得後の Skill が見つからない場合は、再読込や次の依頼が必要かを記録し、初回利用は未合格とします。</p>
+
+<nav aria-label="次に読む"><a href="gitlab-cursor-plan.html#phases">導入計画へ戻る</a><a href="gitlab-tasks.json">タスク一覧</a></nav>
+</main>
+</body>
+</html>
